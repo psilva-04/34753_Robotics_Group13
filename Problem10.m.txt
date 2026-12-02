@@ -1,0 +1,600 @@
+%% Robot dynamics - numerical calculation
+clear; clc; close all;
+
+%% PARAMETERS
+
+m1 = 0.060;
+b = 0.050;
+
+I0 = m1*b^2/9;
+
+g_const = 9.81;
+h = 1e-6;
+
+%% TIME
+
+time = linspace(0,8,4001);
+
+%% BENCHMARK CONFIGURATIONS
+
+knot_counts = [5,13,37];
+
+methods = {'Quintic','Seventh-degree'};
+
+results = zeros(6,5);
+
+row = 0;
+
+fprintf('I0 = %.10e kg m^2\n\n',I0);
+
+fprintf('%-18s %6s %14s %16s %20s\n', ...
+    'Interpolation','Knots','RMSE [mm]', ...
+    'Peak [Nmm]','Dynamic peak [Nmm]');
+
+%% TRAJECTORY AND DYNAMIC ANALYSIS
+
+for method = 1:2
+
+    for nk = knot_counts
+
+        row = row + 1;
+
+        %% Calculate joint trajectories
+
+        [q,dq,ddq] = trajectory(time,nk,method == 2);
+
+        %% Inertia matrix
+
+        D_all = zeros(4,4,length(time));
+
+        for n = 1:length(time)
+
+            D_all(:,:,n) = D_matrix(q(:,n),I0);
+
+        end
+
+        %% Gravity vector
+
+        G = zeros(4,length(time));
+
+        for n = 1:length(time)
+
+            q2 = q(2,n);
+            q3 = q(3,n);
+            q4 = q(4,n);
+
+            g1 = 0;
+
+            g2 = g_const * (0.0162*cos(q2) ...
+                          + 0.00876*cos(q2 + q3) ...
+                          + 0.001*cos(q2 + q3 + q4) ...
+                          - 0.0006*sin(q2 + q3 + q4));
+
+            g3 = g_const * (0.00876*cos(q2 + q3) ...
+                          + 0.001*cos(q2 + q3 + q4) ...
+                          - 0.0006*sin(q2 + q3 + q4));
+
+            g4 = g_const * (0.001*cos(q2 + q3 + q4) ...
+                          - 0.0006*sin(q2 + q3 + q4));
+
+            G(:,n) = [g1; g2; g3; g4];
+
+        end
+
+        %% Coriolis matrix
+
+        C_all = zeros(4,4,length(time));
+
+        for n = 1:length(time)
+
+            q_current = q(:,n);
+            dq_current = dq(:,n);
+
+            dD = zeros(4,4,4);
+
+            for k = 1:4
+
+                q_plus = q_current;
+                q_minus = q_current;
+
+                q_plus(k) = q_plus(k) + h;
+                q_minus(k) = q_minus(k) - h;
+
+                D_plus = D_matrix(q_plus,I0);
+                D_minus = D_matrix(q_minus,I0);
+
+                dD(:,:,k) = (D_plus-D_minus)/(2*h);
+
+            end
+
+            Cmat = zeros(4,4);
+
+            for i = 1:4
+
+                for j = 1:4
+
+                    for k = 1:4
+
+                        cijk = 0.5 * ( ...
+                            dD(i,j,k) ...
+                          + dD(i,k,j) ...
+                          - dD(j,k,i));
+
+                        Cmat(i,j) = Cmat(i,j) ...
+                                  + cijk*dq_current(k);
+
+                    end
+
+                end
+
+            end
+
+            C_all(:,:,n) = Cmat;
+
+        end
+
+        %% Joint torques [Nm]
+
+        tau = zeros(4,length(time));
+
+        tau_dyn = zeros(4,length(time));
+
+        for n = 1:length(time)
+
+            tau_dyn(:,n) = ...
+                D_all(:,:,n)*ddq(:,n) ...
+              + C_all(:,:,n)*dq(:,n);
+
+            tau(:,n) = tau_dyn(:,n) + G(:,n);
+
+        end
+
+        %% Contouring error [mm]
+
+        pos = forward_kinematics(q);
+
+        ec = sqrt( ...
+            (pos(1,:)-150).^2 ...
+          + (sqrt(pos(2,:).^2 ...
+          + (pos(3,:)-120).^2)-32).^2);
+
+        RMSE = sqrt(mean(ec.^2));
+
+        max_error = max(ec);
+
+        %% Benchmark metrics [Nmm]
+
+        tau_max = 1000*max(abs(tau(:)));
+
+        tau_dyn_max = 1000*max(abs(tau_dyn(:)));
+
+        results(row,:) = [ ...
+            nk,RMSE,max_error,tau_max,tau_dyn_max];
+
+        fprintf('%-18s %6d %14.6f %16.3f %20.3f\n', ...
+            methods{method},nk,RMSE,tau_max,tau_dyn_max);
+
+        %% Plot original Problem 6 trajectory
+
+        if method == 1 && nk == 5
+
+            figure;
+
+            plot(time,tau.','LineWidth',1.5);
+
+            xlabel('Time [s]');
+            ylabel('Joint torque [Nm]');
+
+            legend('Joint 1','Joint 2', ...
+                   'Joint 3','Joint 4');
+
+            grid on;
+
+            tau_original = tau;
+
+        end
+
+    end
+
+end
+
+%% BENCHMARK COMPARISON
+
+RMSE_reduction = 100 * ...
+    (1-results(4,2)/results(1,2));
+
+dynamic_torque_ratio = results(6,5)/results(1,5);
+
+total_torque_increase = 100 * ...
+    (results(6,4)/results(1,4)-1);
+
+fprintf('\nBenchmark comparison:\n');
+
+fprintf('RMSE reduction, seventh-degree 5 knots: %.2f %%\n', ...
+    RMSE_reduction);
+
+fprintf('Dynamic torque ratio, seventh-degree 37 knots: %.2f\n', ...
+    dynamic_torque_ratio);
+
+fprintf('Total torque increase, seventh-degree 37 knots: %.2f %%\n', ...
+    total_torque_increase);
+
+
+%% Local function: trajectory generation
+
+function [q,dq,ddq] = trajectory(time,nk,seventh_degree)
+
+a2 = 93;
+a3 = 93;
+a4 = 50;
+d1 = 50;
+
+R = 32;
+
+phi = linspace(0,2*pi,nk);
+
+T = 8/(nk-1);
+
+q_knots = zeros(4,nk);
+
+dq_knots = zeros(4,nk);
+
+%% Inverse kinematics at the knot-points
+
+for j = 1:nk
+
+    x = 150;
+    y = R*cos(phi(j));
+    z = 120 + R*sin(phi(j));
+
+    q1 = atan2(y,x);
+
+    rw = sqrt(x^2+y^2)-a4;
+    hw = z-d1;
+
+    c3 = (rw^2+hw^2-a2^2-a3^2)/(2*a2*a3);
+
+    q3 = acos(c3);
+
+    q2 = atan2(hw,rw) ...
+       - atan2(a3*sin(q3),a2+a3*cos(q3));
+
+    q4 = -q2-q3;
+
+    q_knots(:,j) = [q1;q2;q3;q4];
+
+    %% Joint velocities at intermediate knot-points
+
+    if j > 1 && j < nk
+
+        J = augmented_jacobian(q_knots(:,j));
+
+        v = [0;
+            -27*sin(phi(j));
+             27*cos(phi(j));
+             0];
+
+        dq_knots(:,j) = J\v;
+
+    end
+
+end
+
+%% Quintic interpolation matrix in normalized time
+
+H = [1 0 0  0  0  0;
+     0 1 0  0  0  0;
+     0 0 2  0  0  0;
+     1 1 1  1  1  1;
+     0 1 2  3  4  5;
+     0 0 2  6 12 20];
+
+q = zeros(4,length(time));
+
+dq = zeros(4,length(time));
+
+ddq = zeros(4,length(time));
+
+%% Seventh-degree correction basis
+
+% b1(s) = 64*s^3*(1-s)^3
+% b2(s) = b1(s)*(2*s-1)
+% s = local time / segment duration
+
+b1 = [-64 192 -192 64 0 0 0];
+
+b2 = conv(b1,[2 -1]);
+
+B = [0 b1;
+     b2];
+
+%% Least-squares optimization settings
+
+if seventh_degree
+
+    options = optimoptions('lsqnonlin', ...
+        'Display','off', ...
+        'FunctionTolerance',1e-14, ...
+        'StepTolerance',1e-12, ...
+        'OptimalityTolerance',1e-12, ...
+        'MaxIterations',1000, ...
+        'MaxFunctionEvaluations',10000);
+
+end
+
+%% Interpolation of each segment
+
+for j = 1:nk-1
+
+    rhs = [q_knots(:,j).';
+           T*dq_knots(:,j).';
+           zeros(1,4);
+           q_knots(:,j+1).';
+           T*dq_knots(:,j+1).';
+           zeros(1,4)];
+
+    coeff = fliplr((H\rhs).');
+
+    %% Optimized seventh-degree interpolation
+
+    if seventh_degree
+
+        coeff = [zeros(4,2),coeff];
+
+        s_fit = linspace(0,1,41);
+
+        s_fit = s_fit(2:end-1);
+
+        x0 = zeros(6,1);
+
+        residual = @(x) contouring_residual( ...
+            x,coeff,B,s_fit);
+
+        x_opt = lsqnonlin(residual,x0,[],[],options);
+
+        correction = reshape(x_opt,3,2).';
+
+        % Preserve horizontal stylus orientation
+
+        correction(:,4) = ...
+            -correction(:,2)-correction(:,3);
+
+        coeff = coeff + correction.'*B;
+
+    end
+
+    %% Evaluate joint positions, velocities and accelerations
+
+    segment_index = min(floor(time/T)+1,nk-1);
+
+    idx = find(segment_index == j);
+
+    s = (time(idx)-(j-1)*T)/T;
+
+    for i = 1:4
+
+        c = coeff(i,:);
+
+        dc = polyder(c);
+
+        ddc = polyder(dc);
+
+        q(i,idx) = polyval(c,s);
+
+        dq(i,idx) = polyval(dc,s)/T;
+
+        ddq(i,idx) = polyval(ddc,s)/T^2;
+
+    end
+
+end
+
+end
+
+
+%% Local function: contouring residual for least squares
+
+function residual = contouring_residual(x,coeff,B,s)
+
+correction = reshape(x,3,2).';
+
+correction(:,4) = ...
+    -correction(:,2)-correction(:,3);
+
+coeff_new = coeff + correction.'*B;
+
+q = zeros(4,length(s));
+
+for i = 1:4
+
+    q(i,:) = polyval(coeff_new(i,:),s);
+
+end
+
+pos = forward_kinematics(q);
+
+e1 = pos(1,:)-150;
+
+e2 = sqrt(pos(2,:).^2 ...
+   + (pos(3,:)-120).^2)-32;
+
+residual = [e1;e2];
+
+residual = residual(:);
+
+end
+
+
+%% Local function: forward kinematics [mm]
+
+function pos = forward_kinematics(q)
+
+q1 = q(1,:);
+q2 = q(2,:);
+q3 = q(3,:);
+q4 = q(4,:);
+
+r = 93*cos(q2) ...
+  + 93*cos(q2+q3) ...
+  + 50*cos(q2+q3+q4);
+
+x = cos(q1).*r;
+
+y = sin(q1).*r;
+
+z = 50 ...
+  + 93*sin(q2) ...
+  + 93*sin(q2+q3) ...
+  + 50*sin(q2+q3+q4);
+
+pos = [x;y;z];
+
+end
+
+
+%% Local function: augmented Jacobian
+
+function J = augmented_jacobian(q)
+
+q1 = q(1);
+q2 = q(2);
+q3 = q(3);
+q4 = q(4);
+
+c1 = cos(q1);
+s1 = sin(q1);
+
+A = 93*cos(q2) ...
+  + 93*cos(q2+q3) ...
+  + 50*cos(q2+q3+q4);
+
+B = 93*sin(q2) ...
+  + 93*sin(q2+q3) ...
+  + 50*sin(q2+q3+q4);
+
+C = 93*cos(q2+q3) ...
+  + 50*cos(q2+q3+q4);
+
+D = 93*sin(q2+q3) ...
+  + 50*sin(q2+q3+q4);
+
+E = 50*cos(q2+q3+q4);
+
+F = 50*sin(q2+q3+q4);
+
+J = [-s1*A, -c1*B, -c1*D, -c1*F;
+      c1*A, -s1*B, -s1*D, -s1*F;
+         0,     A,     C,     E;
+         0,     1,     1,     1];
+
+end
+
+
+%% Local function: inertia matrix at any joint configuration
+
+function Dmat = D_matrix(q,I0)
+
+q2 = q(2);
+q3 = q(3);
+q4 = q(4);
+
+c2 = cos(q2);
+s2 = sin(q2);
+
+c23 = cos(q2+q3);
+s23 = sin(q2+q3);
+
+c234 = cos(q2+q3+q4);
+s234 = sin(q2+q3+q4);
+
+%% Link 1 - Inertia matrix contribution
+
+D1 = [0.4*I0, 0, 0, 0;
+           0, 0, 0, 0;
+           0, 0, 0, 0;
+           0, 0, 0, 0];
+
+%% Link 2 - Inertia matrix contribution
+
+D2 = [0.08*(0.063)^2*c2^2 ...
+      + I0*(0.45*s2^2+1.4*c2^2), 0, 0, 0;
+      0, 0.08*(0.063)^2+1.2*I0, 0, 0;
+      0, 0, 0, 0;
+      0, 0, 0, 0];
+
+%% Link 3 - Auxiliary definitions [m]
+
+P = 0.093*c2+0.063*c23;
+
+Q = 0.093*s2+0.063*s23;
+
+U = 0.063*c23;
+
+V = 0.063*s23;
+
+%% Link 3 - Inertia matrix contribution
+
+D3 = [0.08*P^2+I0*(0.45*s23^2+1.4*c23^2), ...
+      0, 0, 0;
+
+      0, ...
+      0.08*(P^2+Q^2)+1.2*I0, ...
+      0.08*(P*U+Q*V)+1.2*I0, ...
+      0;
+
+      0, ...
+      0.08*(P*U+Q*V)+1.2*I0, ...
+      0.08*(U^2+V^2)+1.2*I0, ...
+      0;
+
+      0, 0, 0, 0];
+
+%% Link 4 - Auxiliary definitions [m]
+
+A = 0.093*c2 ...
+  + 0.093*c23 ...
+  + 0.025*c234 ...
+  - 0.015*s234;
+
+B = 0.093*s2 ...
+  + 0.093*s23 ...
+  + 0.025*s234 ...
+  + 0.015*c234;
+
+C = 0.093*c23 ...
+  + 0.025*c234 ...
+  - 0.015*s234;
+
+D = 0.093*s23 ...
+  + 0.025*s234 ...
+  + 0.015*c234;
+
+E = 0.025*c234-0.015*s234;
+
+F = 0.025*s234+0.015*c234;
+
+%% Link 4 - Translational contribution
+
+D4_trans = 0.04 * ...
+    [A^2, 0, 0, 0;
+     0, A^2+B^2, A*C+B*D, A*E+B*F;
+     0, A*C+B*D, C^2+D^2, C*E+D*F;
+     0, A*E+B*F, C*E+D*F, E^2+F^2];
+
+%% Link 4 - Rotational contribution
+
+D4_rot = 0.5*I0 * ...
+    [1, 0, 0, 0;
+     0, 1, 1, 1;
+     0, 1, 1, 1;
+     0, 1, 1, 1];
+
+%% Link 4 - Inertia matrix contribution
+
+D4 = D4_trans+D4_rot;
+
+%% Total inertia matrix
+
+Dmat = D1+D2+D3+D4;
+
+end
